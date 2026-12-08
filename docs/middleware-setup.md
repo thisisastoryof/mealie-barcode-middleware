@@ -47,8 +47,8 @@ TIMEZONE=Europe/Berlin
 ```yaml
 services:
   barcode-middleware:
-    build: .
-    image: mealie-barcode-middleware:latest
+    image: ghcr.io/thisisastoryof/mealie-barcode-middleware:latest
+    # build: .   # uncomment (and remove image:) to build from source
     restart: unless-stopped
     ports:
       - "9930:8000"
@@ -77,12 +77,25 @@ docker compose up -d
 
 The service is available at `http://your-middleware-ip:9930`. The SQLite database is persisted in `./middleware-data/barcode.db`.
 
+### Image Tags
+
+Images are published to GitHub Container Registry for `linux/amd64` and `linux/arm64`:
+
+| Tag | Contents |
+| --- | --- |
+| `:latest` | Newest release |
+| `:1.2.3`, `:1.2` | A specific release (pin this for stability) |
+| `:main` | Newest build of the `main` branch |
+| `:dev` | Newest build of the `dev` branch (may be unstable) |
+
 ### Updating
 
 ```bash
-git pull
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+If you build from source instead (`build: .`), run `git pull` and `docker compose up -d --build`.
 
 ---
 

@@ -1,7 +1,10 @@
 services:
   mealie-barcode-middleware:
-    build: .
-    image: mealie-barcode-middleware:latest
+    # Published image. Pin a release (e.g. :1.0.0) for stability,
+    # use :latest for the newest release, or :main for the newest build.
+    image: ghcr.io/thisisastoryof/mealie-barcode-middleware:latest
+    # To build from source instead, comment out `image:` and uncomment:
+    # build: .
     restart: unless-stopped
     ports:
       - "9930:8000"
