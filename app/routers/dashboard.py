@@ -8,7 +8,7 @@ from starlette.responses import StreamingResponse
 from app.database import get_db
 from app.events import scan_events
 from app.models import ApiToken, BarcodeCache, BarcodeMapping, Item, RetryQueue
-from app.services.mealie import check_connectivity
+from app.services.mealie import check_mealie
 from app.templating import templates, _localtime
 
 router = APIRouter()
@@ -68,7 +68,8 @@ def dashboard(request: Request, db: Session = Depends(get_db)):
         recent_items.append({"barcode": bc, "status": status, "item": item})
 
     # Health
-    mealie_reachable = check_connectivity()
+    mealie = check_mealie()
+    mealie_reachable = mealie["ok"]
 
     last_sync = db.query(Item.synced_at).filter(Item.source == "mealie").order_by(Item.synced_at.desc()).first()
     last_sync_time = last_sync[0] if last_sync else None
@@ -83,6 +84,7 @@ def dashboard(request: Request, db: Session = Depends(get_db)):
         "unknown_count": unknown_count,
         "recent_items": recent_items,
         "mealie_reachable": mealie_reachable,
+        "mealie_error": mealie["error"],
         "last_sync_time": last_sync_time,
         "has_tokens": has_tokens,
     })

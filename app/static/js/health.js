@@ -15,7 +15,7 @@
             var up = d.mealie_reachable;
             indicator.className = 'status-indicator status-' + (up ? 'green' : 'red') + (up ? ' status-indicator-animated' : '');
             statusEl.className = 'text-' + (up ? 'green' : 'red');
-            statusEl.textContent = up ? 'Connected' : 'Unreachable';
+            statusEl.textContent = up ? 'Connected' : (d.mealie_error || 'Unreachable');
         }).catch(function() {
             indicator.className = 'status-indicator status-red';
             statusEl.className = 'text-red';
