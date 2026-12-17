@@ -59,3 +59,9 @@ def _migrate():
         if "shopping_item_id" not in columns:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE barcode_cache ADD COLUMN shopping_item_id VARCHAR"))
+
+    if "retry_queue" in tables:
+        columns = {c["name"] for c in insp.get_columns("retry_queue")}
+        if "last_error" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE retry_queue ADD COLUMN last_error TEXT"))

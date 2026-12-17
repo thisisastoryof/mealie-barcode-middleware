@@ -8,7 +8,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.events import scan_events
 from app.models import BarcodeMapping, Item, Activity, RetryQueue
-from app.services.mealie import sync_items
+from app.services.mealie import post_shopping_item, sync_items
 from app.utils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,6 @@ def _run_item_sync():
 
 def _process_retry_queue():
     """Background job: retry failed Mealie shopping list additions."""
-    import httpx
     from app.pause import is_paused
 
     db = SessionLocal()
@@ -49,49 +48,43 @@ def _process_retry_queue():
             return
 
         logger.info(f"Processing {len(pending)} retry queue items")
-        headers = {
-            "Authorization": f"Bearer {settings.mealie_api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        url = f"{settings.mealie_url}/api/households/shopping/items"
 
         for item in pending:
             try:
                 payload = json.loads(item.payload)
-                resp = httpx.post(url, headers=headers, json=payload, timeout=10)
-                if resp.status_code in (200, 201):
-                    db.delete(item)
-                    logger.info(f"Retry success for barcode={item.barcode}")
-                else:
-                    item.attempts += 1
-                    if item.attempts >= settings.max_retry_attempts:
-                        _create_retry_failed_activity(item, db)
-                        db.delete(item)
-                        logger.warning(
-                            f"Retry permanently failed for {item.barcode} after "
-                            f"{item.attempts} attempts (HTTP {resp.status_code})"
-                        )
-                    else:
-                        backoff = min(2**item.attempts, 480)
-                        item.next_retry_at = now + timedelta(minutes=backoff)
-                        logger.warning(
-                            f"Retry failed for {item.barcode}: HTTP {resp.status_code}, "
-                            f"next retry in {backoff}m"
-                        )
-            except httpx.HTTPError as e:
-                item.attempts += 1
-                if item.attempts >= settings.max_retry_attempts:
-                    _create_retry_failed_activity(item, db)
-                    db.delete(item)
-                    logger.warning(
-                        f"Retry permanently failed for {item.barcode} after "
-                        f"{item.attempts} attempts: {e}"
-                    )
-                else:
-                    backoff = min(2**item.attempts, 480)
-                    item.next_retry_at = now + timedelta(minutes=backoff)
-                    logger.warning(f"Retry error for {item.barcode}: {e}, next in {backoff}m")
+            except (json.JSONDecodeError, TypeError):
+                logger.error(f"Dropping unreadable retry payload for {item.barcode}")
+                item.last_error = "Unreadable queued payload"
+                _create_retry_failed_activity(item, db)
+                db.delete(item)
+                continue
+
+            # The shopping list id is frozen into the payload when the scan is
+            # queued. Always send to the list configured *now*, so fixing the
+            # setting also fixes what is already waiting in the queue.
+            if settings.mealie_shopping_list_id:
+                payload["shoppingListId"] = settings.mealie_shopping_list_id
+                item.payload = json.dumps(payload)
+
+            success, _created_id, error = post_shopping_item(payload)
+            if success:
+                db.delete(item)
+                logger.info(f"Retry success for barcode={item.barcode}")
+                continue
+
+            item.attempts += 1
+            item.last_error = error
+            if item.attempts >= settings.max_retry_attempts:
+                _create_retry_failed_activity(item, db)
+                db.delete(item)
+                logger.warning(
+                    f"Retry permanently failed for {item.barcode} after "
+                    f"{item.attempts} attempts: {error}"
+                )
+            else:
+                backoff = min(2**item.attempts, 480)
+                item.next_retry_at = now + timedelta(minutes=backoff)
+                logger.warning(f"Retry failed for {item.barcode}: {error}, next retry in {backoff}m")
 
         db.commit()
     finally:
@@ -102,12 +95,18 @@ def _create_retry_failed_activity(item: RetryQueue, db):
     """Create an activity entry when a retry queue item permanently fails."""
     try:
         payload = json.loads(item.payload)
-        item_hint = payload.get("note") or payload.get("foodId") or item.barcode
+        item_hint = payload.get("note") or None
+        food_id = payload.get("foodId")
+        if not item_hint and food_id:
+            food = db.get(Item, food_id)
+            item_hint = food.name if food else food_id
+        item_hint = item_hint or item.barcode
     except (json.JSONDecodeError, TypeError):
         item_hint = item.barcode
 
     title = "Failed to add to shopping list"
-    message = f"{item_hint} — could not reach Mealie after {item.attempts} retries"
+    reason = item.last_error or "Mealie did not accept the item"
+    message = f"{item_hint} — gave up after {item.attempts} attempts ({reason})"
 
     db.add(Activity(
         barcode=item.barcode,

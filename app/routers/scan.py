@@ -15,8 +15,7 @@ from app.models import BarcodeCache, BarcodeMapping, Item, Activity
 from app.services.barcode_lookup import perform_lookup, needs_background_enrich, enrich_barcode_background
 from app.services.fuzzy import try_auto_map
 from app.services.mealie import (
-    add_to_shopping_list_by_item,
-    add_to_shopping_list_by_note,
+    add_shopping_item,
     add_shopping_note,
     enqueue_retry,
 )
@@ -107,9 +106,10 @@ def _process_scan(barcode: str, db: Session, background_tasks: BackgroundTasks) 
             _emit_scan_event(barcode, resp)
             _save_activity(barcode, "Scanned (scan & link)", item_name, resp.result, db)
         else:
-            resp = _add_via_item(item, item_name, barcode, db, cached=cached)
+            resp, error = _add_via_item(item, item_name, barcode, db, cached=cached)
             _emit_scan_event(barcode, resp)
-            _save_activity(barcode, "Added to list", item_name, resp.result, db)
+            title, message = _added_activity(resp, error)
+            _save_activity(barcode, title, message, resp.result, db)
         return resp
 
     # --- GENERIC QR code handling ---
@@ -150,14 +150,14 @@ def _process_scan(barcode: str, db: Session, background_tasks: BackgroundTasks) 
             # Skip shopping list
             resp = ScanResponse(result="unknown", item=barcode, via=None, paused=paused)
         else:
-            success, item_id = add_shopping_note(note)
+            success, item_id, error = add_shopping_note(note)
             if success:
                 if item_id and cached:
                     cached.shopping_item_id = item_id
                     db.commit()
                 resp = ScanResponse(result="unknown", item=barcode, via="note")
             else:
-                _enqueue_note(barcode, note, db)
+                _enqueue_note(barcode, note, db, error)
                 resp = ScanResponse(result="unknown", item=barcode, via="note")
         resp.needs_action = True
         resp.action_url = _build_action_url(barcode)
@@ -180,10 +180,11 @@ def _process_scan(barcode: str, db: Session, background_tasks: BackgroundTasks) 
             )
             _save_activity(barcode, "Scanned (scan & link)", item_name, resp.result, db)
         else:
-            resp = _add_via_item(item, item_name, barcode, db, cached=cached)
+            resp, error = _add_via_item(item, item_name, barcode, db, cached=cached)
             resp.needs_action = True
             resp.action_url = _build_action_url(barcode)
-            _save_activity(barcode, "Added to list", item_name, resp.result, db)
+            title, message = _added_activity(resp, error)
+            _save_activity(barcode, title, message, resp.result, db)
         _emit_scan_event(barcode, resp)
         _save_notification(barcode, "Auto-linked — review", f"{cached.title or barcode} → {item_name}", "auto_mapped", db)
         return resp
@@ -202,7 +203,7 @@ def _process_scan(barcode: str, db: Session, background_tasks: BackgroundTasks) 
         _save_activity(barcode, activity_title, note, result_type, db)
         _save_notification(barcode, "Not linked", f"{note} — tap to link to a Mealie item", "needs_mapping", db)
     else:
-        success, item_id = add_shopping_note(note)
+        success, item_id, error = add_shopping_note(note)
         if success:
             if item_id and cached:
                 cached.shopping_item_id = item_id
@@ -215,13 +216,13 @@ def _process_scan(barcode: str, db: Session, background_tasks: BackgroundTasks) 
             _save_activity(barcode, "Added to list", note + " (via note)", "added_as_note", db)
             _save_notification(barcode, "Not linked", f"{note} — tap to link to a Mealie item", "needs_mapping", db)
         else:
-            _enqueue_note(barcode, note, db)
+            _enqueue_note(barcode, note, db, error)
             resp = ScanResponse(
                 result="queued", item=note, via="note",
                 brand=cached.brand, quantity=cached.quantity,
                 needs_action=True, action_url=_build_action_url(barcode),
             )
-            _save_activity(barcode, "Queued", note, "queued", db)
+            _save_activity(barcode, "Queued", _with_error(note, error), "queued", db)
     _emit_scan_event(barcode, resp)
     return resp
 
@@ -311,7 +312,8 @@ def _handle_generic(term: str, barcode: str, db: Session, paused: bool = False) 
             resp = ScanResponse(result="added", item=best_item.name, via=None, paused=True)
             _save_activity(barcode, "Scanned (scan & link)", best_item.name, resp.result, db)
             return resp
-        return _add_via_item(best_item, best_item.name, barcode, db)
+        resp, error = _add_via_item(best_item, best_item.name, barcode, db)
+        return resp
 
     if paused:
         resp = ScanResponse(result="added_as_note", item=term, via=None, paused=True)
@@ -319,67 +321,81 @@ def _handle_generic(term: str, barcode: str, db: Session, paused: bool = False) 
         return resp
 
     # Fallback: add as note
-    success, item_id = add_shopping_note(term)
+    success, item_id, error = add_shopping_note(term)
     if success:
         if item_id and existing:
             existing.shopping_item_id = item_id
             db.commit()
         return ScanResponse(result="added_as_note", item=term, via="note")
     else:
-        _enqueue_note(barcode, term, db)
+        _enqueue_note(barcode, term, db, error)
         return ScanResponse(result="queued", item=term, via="note")
 
 
 def _add_via_item(
     item: Item | None, item_name: str, barcode: str, db: Session,
     cached: BarcodeCache | None = None,
-) -> ScanResponse:
-    """Add to shopping list based on item source; queue on failure."""
+) -> tuple[ScanResponse, str | None]:
+    """Add to shopping list based on item source; queue on failure.
+
+    Returns the response and, when the add was queued, why Mealie refused it.
+    """
     brand = cached.brand if cached else None
     quantity = cached.quantity if cached else None
     item_source = item.source if item else None
 
     if item and item.source == "mealie":
-        success = add_to_shopping_list_by_item(item.id)
+        success, _created_id, error = add_shopping_item(item.id)
         if success:
             return ScanResponse(
                 result="added", item=item_name, via="item_id",
                 brand=brand, quantity=quantity, item_source=item_source,
-            )
+            ), None
         else:
             payload = {
                 "shoppingListId": settings.mealie_shopping_list_id,
                 "foodId": item.id,
                 "quantity": 1,
             }
-            enqueue_retry(barcode, payload, db)
+            enqueue_retry(barcode, payload, db, error)
             return ScanResponse(
                 result="queued", item=item_name, via="item_id",
                 brand=brand, quantity=quantity, item_source=item_source,
-            )
+            ), error
     else:
         note = item.name if item else item_name
-        success = add_to_shopping_list_by_note(note)
+        success, _created_id, error = add_shopping_note(note)
         if success:
             return ScanResponse(
                 result="added", item=note, via="note",
                 brand=brand, quantity=quantity, item_source=item_source,
-            )
+            ), None
         else:
-            _enqueue_note(barcode, note, db)
+            _enqueue_note(barcode, note, db, error)
             return ScanResponse(
                 result="queued", item=note, via="note",
                 brand=brand, quantity=quantity, item_source=item_source,
-            )
+            ), error
 
 
-def _enqueue_note(barcode: str, note: str, db: Session) -> None:
+def _enqueue_note(barcode: str, note: str, db: Session, error: str | None = None) -> None:
     """Enqueue a note-based shopping list addition for retry."""
     payload = {
         "shoppingListId": settings.mealie_shopping_list_id,
         "note": note,
     }
-    enqueue_retry(barcode, payload, db)
+    enqueue_retry(barcode, payload, db, error)
+
+
+def _with_error(message: str, error: str | None) -> str:
+    return f"{message} — {error}" if error else message
+
+
+def _added_activity(resp: ScanResponse, error: str | None) -> tuple[str, str]:
+    """Activity title + message for a mapped scan, honest about a queued add."""
+    if resp.result == "queued":
+        return "Queued", _with_error(resp.item or "", error)
+    return "Added to list", resp.item or ""
 
 
 # ── Mobile App Endpoint ─────────────────────────────────────────────

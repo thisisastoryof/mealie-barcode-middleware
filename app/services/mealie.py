@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -20,17 +21,48 @@ def _headers() -> dict:
     }
 
 
-def check_connectivity() -> bool:
-    """Check if Mealie is reachable."""
+def check_mealie() -> dict:
+    """Check that Mealie is reachable, accepts our API key and has the shopping list.
+
+    ``/api/app/about`` needs no auth, so it says nothing about a wrong API key
+    or a wrong shopping list id. Fetching the configured shopping list checks
+    all three at once. Returns ``{"ok": bool, "error": str | None}``.
+    """
+    try:
+        uuid.UUID(str(settings.mealie_shopping_list_id))
+    except ValueError:
+        return {"ok": False, "error": "Shopping list ID is not a valid UUID — check MEALIE_SHOPPING_LIST_ID"}
     try:
         resp = httpx.get(
-            f"{settings.mealie_url}/api/app/about",
+            f"{settings.mealie_url}/api/households/shopping/lists/{settings.mealie_shopping_list_id}",
             headers=_headers(),
             timeout=5,
         )
-        return resp.status_code == 200
-    except httpx.HTTPError:
-        return False
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": f"Mealie unreachable: {e.__class__.__name__}"}
+    if resp.status_code == 200:
+        return {"ok": True, "error": None}
+    if resp.status_code in (401, 403):
+        return {"ok": False, "error": f"Mealie rejected the API key (HTTP {resp.status_code})"}
+    if resp.status_code in (404, 422):
+        return {"ok": False, "error": f"Shopping list not found in Mealie (HTTP {resp.status_code})"}
+    return {"ok": False, "error": f"Mealie returned HTTP {resp.status_code}"}
+
+
+def describe_http_error(resp: httpx.Response) -> str:
+    """Short, human-readable reason for a failed Mealie response."""
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = body.get("detail") or body.get("message") or ""
+            if not isinstance(detail, str):
+                detail = json.dumps(detail)
+    except ValueError:
+        detail = resp.text or ""
+    detail = " ".join(str(detail).split())[:200]
+    reason = f"HTTP {resp.status_code}"
+    return f"{reason}: {detail}" if detail else reason
 
 
 def sync_items(db: Session) -> int:
@@ -102,39 +134,36 @@ def sync_items(db: Session) -> int:
     return count
 
 
-def add_shopping_item(item_id: str) -> tuple[bool, str | None]:
-    """Add item to Mealie shopping list via food ID. Returns (success, created_item_id)."""
+# The scanner waits for the scan response, so the first attempt stays short.
+# The retry queue runs in the background and can afford to wait longer.
+SCAN_POST_TIMEOUT = 3
+
+
+def add_shopping_item(item_id: str) -> tuple[bool, str | None, str | None]:
+    """Add item to Mealie shopping list via food ID. Returns (success, created_item_id, error)."""
     payload = {
         "shoppingListId": settings.mealie_shopping_list_id,
         "foodId": item_id,
         "quantity": 1,
     }
-    return _post_shopping_item(payload)
+    return post_shopping_item(payload, timeout=SCAN_POST_TIMEOUT)
 
 
-def add_shopping_note(note: str) -> tuple[bool, str | None]:
-    """Add a plain note to the Mealie shopping list. Returns (success, created_item_id)."""
+def add_shopping_note(note: str) -> tuple[bool, str | None, str | None]:
+    """Add a plain note to the Mealie shopping list. Returns (success, created_item_id, error)."""
     payload = {
         "shoppingListId": settings.mealie_shopping_list_id,
         "note": note,
     }
-    return _post_shopping_item(payload)
+    return post_shopping_item(payload, timeout=SCAN_POST_TIMEOUT)
 
 
-def add_to_shopping_list_by_item(item_id: str) -> bool:
-    """Bool wrapper for callers that don't need the created item id."""
-    return add_shopping_item(item_id)[0]
-
-
-def add_to_shopping_list_by_note(note: str) -> bool:
-    """Bool wrapper for callers that don't need the created item id."""
-    return add_shopping_note(note)[0]
-
-
-def _post_shopping_item(payload: dict) -> tuple[bool, str | None]:
+def post_shopping_item(payload: dict, timeout: float = 10) -> tuple[bool, str | None, str | None]:
     """POST to Mealie shopping items endpoint.
 
-    Returns ``(success, created_item_id)``. ``success`` reflects the HTTP
+    Returns ``(success, created_item_id, error)``. ``error`` is a short reason
+    when the POST failed (HTTP status + Mealie's message, or the network
+    error), so a later "failed" activity can say *why*. ``success`` reflects the HTTP
     result only; ``created_item_id`` is the id of the newly created line
     (``createdItems[0].id`` in Mealie's ``ShoppingListItemsCollectionOut``)
     or ``None`` if it could not be parsed. A successful POST that returns no
@@ -143,7 +172,7 @@ def _post_shopping_item(payload: dict) -> tuple[bool, str | None]:
     """
     url = f"{settings.mealie_url}/api/households/shopping/items"
     try:
-        resp = httpx.post(url, headers=_headers(), json=payload, timeout=3)
+        resp = httpx.post(url, headers=_headers(), json=payload, timeout=timeout)
         if resp.status_code in (200, 201):
             item_id = None
             try:
@@ -152,12 +181,12 @@ def _post_shopping_item(payload: dict) -> tuple[bool, str | None]:
                     item_id = created[0].get("id")
             except (ValueError, TypeError, AttributeError):
                 logger.warning("Mealie shopping POST succeeded but created id could not be parsed")
-            return True, item_id
+            return True, item_id, None
         logger.warning(f"Mealie shopping POST returned {resp.status_code}: {resp.text}")
-        return False, None
+        return False, None, describe_http_error(resp)
     except httpx.HTTPError as e:
-        logger.error(f"Mealie shopping POST failed: {e}")
-        return False, None
+        logger.error(f"Mealie shopping POST failed: {e!r}")
+        return False, None, f"Mealie unreachable: {e.__class__.__name__}"
 
 
 def _get_shopping_item(item_id: str) -> dict | None:
@@ -273,7 +302,7 @@ def reconcile_linked_barcode(barcode: str) -> None:
         db.close()
 
 
-def enqueue_retry(barcode: str, payload: dict, db: Session) -> None:
+def enqueue_retry(barcode: str, payload: dict, db: Session, error: str | None = None) -> None:
     """Add a failed Mealie request to the retry queue (skip if already pending)."""
     existing = db.query(RetryQueue).filter(RetryQueue.barcode == barcode).first()
     if existing:
@@ -282,6 +311,7 @@ def enqueue_retry(barcode: str, payload: dict, db: Session) -> None:
     db.add(RetryQueue(
         barcode=barcode,
         payload=json.dumps(payload),
+        last_error=error,
         attempts=0,
         next_retry_at=utcnow(),
         created_at=utcnow(),

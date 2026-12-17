@@ -27,7 +27,7 @@
                         <h2 class="page-title mb-0">Mealie</h2>
                         <div class="text-secondary">
                             <ul class="list-inline list-inline-dots mb-0">
-                                <li class="list-inline-item"><span id="health-status" class="text-{{ 'green' if mealie_reachable else 'red' }}">{{ "Connected" if mealie_reachable else "Unreachable" }}</span></li>
+                                <li class="list-inline-item"><span id="health-status" class="text-{{ 'green' if mealie_reachable else 'red' }}">{{ "Connected" if mealie_reachable else (mealie_error or "Unreachable") }}</span></li>
                                 {% if last_sync_time %}
                                 <li class="list-inline-item">Last sync: {{ last_sync_time|localtime }}</li>
                                 {% else %}
