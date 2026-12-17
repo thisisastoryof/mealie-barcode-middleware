@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -27,6 +28,10 @@ def check_mealie() -> dict:
     or a wrong shopping list id. Fetching the configured shopping list checks
     all three at once. Returns ``{"ok": bool, "error": str | None}``.
     """
+    try:
+        uuid.UUID(str(settings.mealie_shopping_list_id))
+    except ValueError:
+        return {"ok": False, "error": "Shopping list ID is not a valid UUID — check MEALIE_SHOPPING_LIST_ID"}
     try:
         resp = httpx.get(
             f"{settings.mealie_url}/api/households/shopping/lists/{settings.mealie_shopping_list_id}",
